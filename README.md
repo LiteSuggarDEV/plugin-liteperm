@@ -72,7 +72,7 @@
 
 ```toml
 enable = true       # 管理命令开关，不影响普通权限检查
-event_cache = true  # 多进程设为 false
+event_cache = false  # 默认关闭，仅单进程可启用；已有多进程配置需手动关闭
 import_digest = "填入预检输出的完整摘要"
 ```
 
@@ -91,7 +91,7 @@ lp chat_group 654321 permission list
 lp user help
 ```
 
-- 用户自动继承 default，聊天群自动继承 default_group。修改默认组、删除权限组或覆盖/移除复制的权限时，核对预览后追加 confirm。
+- 用户自动继承 default，聊天群自动继承 default_group。修改默认组、删除权限组或覆盖/移除复制的权限时，由同一操作者核对预览后，在 120 秒内原样重发并追加 confirm。只保留该操作者最近一次预览；目标、来源或待删除组的成员关系有变化时须重新预览。
 - permission check 检查有效授权；list 仅列直接节点。父节点、末段通配和全局 * 均可授权。false 不覆盖其他来源的 true。del 删除子树，unset 仅删除精确键。
 - perm_group add/del 是动态关系；parent add/set/del 是一次性复制缺失键、覆盖全部直接权限、按来源的键删除，不追踪原始来源。
 - 管理入口只检查 SUPERUSERS 和用户自身的 lp.admin（含父节点和通配符），群、权限组和默认组不能授予管理权。
@@ -111,7 +111,7 @@ async def can_edit(uid: str) -> bool:
     return await service.check(Subject("user", uid), "article.edit")
 ```
 
-旧同步 data_manager 文件读写接口已移除。受信任的插件可调用异步 service.execute 进行管理操作；该内部接口不检查调用方身份，转发用户输入前必须先鉴权。
+旧同步 data_manager 文件读写接口已移除。受信任的插件可调用异步 service.execute 进行管理操作；需确认的操作须在预览与确认时传入相同的 actor（操作者 ID），第二次传 confirmed=True。该内部接口不检查调用方身份，转发用户输入前必须先鉴权。
 
 ## 文档
 

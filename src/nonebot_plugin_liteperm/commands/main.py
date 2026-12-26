@@ -20,5 +20,5 @@ async def lp(
     # 即使 COMMAND_SEP 不包含空格，也接受原来的空格分隔写法。
     parts = args.extract_plain_text().split()
     if parts and (kind := KINDS.get(parts[0])):
-        await matcher.finish(await dispatch(kind, parts[1:]))
+        await matcher.finish(await dispatch(event.get_user_id(), kind, parts[1:]))
     await matcher.finish(HELP)

@@ -14,7 +14,7 @@ config_dir = get_plugin_config_dir()
 class Config(BaseModel, extra="allow"):
     enable: bool = Field(default=True, description="启用管理命令")
     event_cache: bool = Field(
-        default=True, description="事件内复用权限快照，多进程部署请关闭"
+        default=False, description="仅单进程部署可开启事件内权限快照"
     )
     import_digest: str = Field(
         default="", description="审核旧数据后填入预检摘要以确认导入"

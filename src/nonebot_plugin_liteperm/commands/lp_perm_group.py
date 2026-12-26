@@ -12,5 +12,7 @@ async def lp_perm_group(
     event: MessageEvent, matcher: Matcher, args: Message = CommandArg()
 ) -> None:
     await matcher.finish(
-        await dispatch("perm_group", args.extract_plain_text().split())
+        await dispatch(
+            event.get_user_id(), "perm_group", args.extract_plain_text().split()
+        )
     )

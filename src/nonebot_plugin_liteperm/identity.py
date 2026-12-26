@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 from nonebot.adapters.onebot.v11 import Event, PrivateMessageEvent
 
+from .utils import GroupEvent
+
 
 def parse_id(value: str) -> str:
     raw = value.strip().removeprefix("qq:")
@@ -30,6 +32,8 @@ class Subject:
 
 def resolve(event: Event, kind: str) -> Subject | None:
     if not isinstance(event, Event) or event.get_type() == "meta_event":
+        return None
+    if kind == "group" and not isinstance(event, GroupEvent):
         return None
     try:
         raw = (

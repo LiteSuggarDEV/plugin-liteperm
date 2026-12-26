@@ -1,10 +1,14 @@
-"""统一事件鉴权和管理操作，事务提交后再使旧快照失效。"""
+"""统一事件鉴权和管理操作，写入期间隔离事件缓存。"""
 
+import hashlib
+import json
 from asyncio import Lock
 from dataclasses import dataclass, field
+from time import time
 
 from nonebot.adapters import Event
 from nonebot.message import event_postprocessor, event_preprocessor
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
@@ -12,7 +16,7 @@ from sqlalchemy.orm.exc import StaleDataError
 from . import storage
 from .config import data_manager
 from .identity import Subject
-from .models import Member, Membership, PermissionGroup
+from .models import Member, Membership, PendingConfirmation, PermissionGroup
 from .nodelib import Permissions, validate_node
 
 
@@ -72,14 +76,35 @@ def edit_nodes(nodes: Permissions, op: str, target: str, value: str) -> None:
         raise ValueError("不支持的操作或布尔值，set 需要 true/false")
 
 
+async def confirm_operation(
+    db: AsyncSession, actor: str, confirmed: bool, state: tuple[object, ...]
+) -> bool:
+    if not actor or len(actor) > 128:
+        raise ValueError("需要有效的操作者 ID")
+    fingerprint = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
+    pending = await db.get(PendingConfirmation, actor, with_for_update=True)
+    now = int(time())
+    if confirmed:
+        if not pending or pending.expires <= now or pending.fingerprint != fingerprint:
+            raise ValueError("预览不存在、已过期或数据已改变，请重新预览")
+        await db.delete(pending)
+        return True
+    if pending is None:
+        pending = PendingConfirmation(actor=actor)
+        db.add(pending)
+    pending.fingerprint = fingerprint
+    pending.expires = now + 120
+    return False
+
+
 async def copy_nodes(
     db: AsyncSession, nodes: Permissions, op: str, target: str
-) -> Permissions:
+) -> tuple[Permissions, PermissionGroup]:
     source = await storage.group(db, group_name(target))
     if source is None:
         raise ValueError("来源权限组不存在")
     if op == "set":
-        return Permissions(dict(source.permissions))
+        return Permissions(dict(source.permissions)), source
     if op not in ("add", "del"):
         raise ValueError("parent 只支持 add/set/del")
     existing = nodes.to_flat()
@@ -88,7 +113,7 @@ async def copy_nodes(
             nodes.unset(name)
         elif name not in existing:
             nodes.set_permission(name, state)
-    return nodes
+    return nodes, source
 
 
 async def link(db: AsyncSession, row: Member, op: str, target: str) -> str:
@@ -125,12 +150,14 @@ class PermissionService:
         if cache is None:
             return await self._load(key)
         async with cache.lock:
-            while key not in cache.snapshots:
-                generation = self._generation
+            while True:
+                async with self._writes:
+                    if key in cache.snapshots:
+                        return cache.snapshots[key]
+                    generation = self._generation
                 result = await self._load(key)
                 if generation == self._generation:
                     cache.snapshots[key] = result
-            return cache.snapshots[key]
 
     async def snapshot(self, key: Subject, event: Event | None = None) -> Snapshot:
         """外部调用只得到副本，不能改写本事件中后续鉴权使用的节点。"""
@@ -164,6 +191,7 @@ class PermissionService:
         value: str = "",
         *,
         confirmed: bool = False,
+        actor: str = "",
     ) -> str:
         key = None if kind == "perm_group" else Subject(kind, identifier)
         if key is None:
@@ -175,32 +203,38 @@ class PermissionService:
             source = view.source(validate_node(target))
             return f"持有该权限，来源：{source}" if source else "未持有该权限"
         async with self._writes:
-            for attempt in range(3):
-                try:
-                    async with storage.transaction() as db:
-                        result = await self._apply(
-                            db,
-                            key,
-                            identifier,
-                            action,
-                            operation,
-                            target,
-                            value,
-                            confirmed,
-                        )
-                    break
-                except (StaleDataError, IntegrityError) as exc:
-                    if attempt == 2:
-                        raise ValueError("数据冲突，请刷新后重试") from exc
+            self._invalidate(key)
+            try:
+                attempt = 0
+                while True:
+                    attempt += 1
+                    try:
+                        async with storage.transaction(write=True) as db:
+                            result = await self._apply(
+                                db,
+                                key,
+                                identifier,
+                                action,
+                                operation,
+                                target,
+                                value,
+                                confirmed,
+                                actor,
+                            )
+                        return result
+                    except (StaleDataError, IntegrityError) as exc:
+                        if attempt == 3:
+                            raise ValueError("数据冲突，请刷新后重试") from exc
+            finally:
+                self._invalidate(key)
+
+    def _invalidate(self, key: Subject | None) -> None:
+        self._generation += 1
+        for cache in _events.values():
+            if key is None:
+                cache.snapshots.clear()
             else:
-                raise RuntimeError("写入失败")
-            self._generation += 1
-            for cache in _events.values():
-                if key is None:
-                    cache.snapshots.clear()
-                else:
-                    cache.snapshots.pop(key, None)
-            return result
+                cache.snapshots.pop(key, None)
 
     async def _apply(
         self,
@@ -212,7 +246,16 @@ class PermissionService:
         target: str,
         value: str,
         confirmed: bool,
+        actor: str,
     ) -> str:
+        request = (
+            key.kind if key else "perm_group",
+            identifier,
+            action,
+            op,
+            target,
+            value,
+        )
         row: Member | PermissionGroup | None
         if key is None:
             row = await storage.group(db, identifier)
@@ -226,8 +269,21 @@ class PermissionService:
             if action == "to" and op == "remove":
                 if identifier in storage.DEFAULTS:
                     raise ValueError("不可删除默认组")
-                if not confirmed:
-                    return f"将删除 {identifier} 及其全部成员关系，请在命令末尾追加 confirm"
+                members = (
+                    await db.scalars(
+                        select(Membership.member_id)
+                        .where(Membership.group_id == row.id)
+                        .order_by(Membership.member_id)
+                        .with_for_update()
+                    )
+                ).all()
+                if not await confirm_operation(
+                    db,
+                    actor,
+                    confirmed,
+                    (request, row.id, row.version, row.permissions, members),
+                ):
+                    return f"将删除 {identifier} 及其 {len(members)} 条成员关系，请在 120 秒内追加 confirm"
                 await db.delete(row)
                 return "权限组已删除"
             if action == "parent" and identifier == target:
@@ -244,6 +300,7 @@ class PermissionService:
             if action == "perm_group":
                 db.add(row)
                 return await link(db, row, op, target)
+        source_state = None
         before = dict(row.permissions)
         nodes = Permissions(dict(before))
         if action == "permission":
@@ -257,21 +314,29 @@ class PermissionService:
                 )
             edit_nodes(nodes, op, target, value)
         elif action == "parent":
-            nodes = await copy_nodes(db, nodes, op, target)
+            nodes, source = await copy_nodes(db, nodes, op, target)
+            source_state = (source.id, source.version, source.permissions)
         else:
             raise ValueError("不支持的操作")
         after = nodes.to_flat()
         if before == after:
             return "权限未变化"
         default = key is None and identifier in storage.DEFAULTS
-        if not confirmed and (default or (action == "parent" and op in ("set", "del"))):
+        if (
+            default or (action == "parent" and op in ("set", "del"))
+        ) and not await confirm_operation(
+            db,
+            actor,
+            confirmed,
+            (request, row.id, row.version, before, after, source_state),
+        ):
             scope = {"default": "所有用户", "default_group": "所有群聊"}.get(
                 identifier, identifier
             )
             diff = sorted(
                 k for k in before.keys() | after.keys() if before.get(k) != after.get(k)
             )
-            return f"将修改 {scope} 的 {len(diff)} 个节点：{', '.join(diff[:10])}。请在命令末尾追加 confirm"
+            return f"将修改 {scope} 的 {len(diff)} 个节点：{', '.join(diff[:10])}。请在 120 秒内追加 confirm"
         row.permissions = after
         db.add(row)
         return "权限已更新"

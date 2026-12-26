@@ -48,3 +48,12 @@ class ImportRecord(Model):
     __tablename__ = "liteperm_import"
     id: Mapped[int] = mapped_column(primary_key=True)
     digest: Mapped[str] = mapped_column(String(128))
+
+
+class PendingConfirmation(Model):
+    """每位操作者仅保留最近一次预览，供不同进程核对。"""
+
+    __tablename__ = "liteperm_confirmation"
+    actor: Mapped[str] = mapped_column(String(128), primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    expires: Mapped[int] = mapped_column()

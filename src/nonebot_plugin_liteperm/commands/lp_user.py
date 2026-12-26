@@ -11,4 +11,6 @@ from .cmd_utils import dispatch
 async def lp_user(
     event: MessageEvent, matcher: Matcher, args: Message = CommandArg()
 ) -> None:
-    await matcher.finish(await dispatch("user", args.extract_plain_text().split()))
+    await matcher.finish(
+        await dispatch(event.get_user_id(), "user", args.extract_plain_text().split())
+    )

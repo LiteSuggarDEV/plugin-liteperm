@@ -42,7 +42,7 @@ parent add|set|del <源权限组>（补缺、覆盖或按键删除）
 如提示确认，请核对预览后在原命令末尾追加 confirm。"""
 
 
-async def dispatch(kind: Kind, args: list[str]) -> str:
+async def dispatch(actor: str, kind: Kind, args: list[str]) -> str:
     if not args or args == ["help"]:
         return usage(kind)
     if len(args) < 3:
@@ -72,11 +72,16 @@ async def dispatch(kind: Kind, args: list[str]) -> str:
     target = params[0] if params else ""
     value = params[1] if count == 2 else ""
     try:
-        if confirmed:
-            return await service.execute(
-                kind, identifier, action, operation, target, value, confirmed=True
-            )
-        return await service.execute(kind, identifier, action, operation, target, value)
+        return await service.execute(
+            kind,
+            identifier,
+            action,
+            operation,
+            target,
+            value,
+            confirmed=confirmed,
+            actor=actor,
+        )
     except ValueError as exc:
         return f"❌ 操作失败：{exc}"
     except Exception:
