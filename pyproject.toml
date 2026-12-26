@@ -1,6 +1,6 @@
 [project]
 name = "nonebot_plugin_liteperm"
-version = "0.1.1"
+version = "0.2.0"
 description = "基于权限节点/权限组/特殊权限的Nonebot权限管理插件。"
 authors = [
     { name = "JohnRichard4096", email = "windowserror@163.com" },
@@ -14,6 +14,9 @@ dependencies = [
     "tomli>=2.2.1",
     "tomli-w>=1.2.0",
     "pydantic>=2.0.0",
+    "sqlalchemy>=2.0",
+    "nonebot-plugin-orm>=0.8.4,<1",
+    "aiosqlite>=0.22.1",
 ]
 requires-python = ">=3.10, <3.14"
 readme = "README.md"
@@ -31,7 +34,7 @@ distribution = true
 
 [tool.ruff]
 line-length = 88
-target-version = "py311"
+target-version = "py310"
 
 [tool.ruff.lint]
 select = [
@@ -59,4 +62,6 @@ ignore = [
 ]
 
 [tool.pyright]
+venvPath = "."
+venv = ".venv"
 typeCheckingMode = "basic"
