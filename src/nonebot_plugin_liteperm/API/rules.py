@@ -1,115 +1,68 @@
+"""兼容 NoneBot Rule/Permission；异常和未知事件不授予权限。"""
+
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
-from typing import TypeAlias, override
+from dataclasses import dataclass
 
-from nonebot.adapters.onebot.v11 import (
-    Event,
-    GroupAdminNoticeEvent,
-    GroupBanNoticeEvent,
-    GroupDecreaseNoticeEvent,
-    GroupIncreaseNoticeEvent,
-    GroupMessageEvent,
-    GroupRecallNoticeEvent,
-    GroupRequestEvent,
-    GroupUploadNoticeEvent,
-)
-from nonebot.log import logger
+from nonebot import logger
+from nonebot.adapters.onebot.v11 import Event
 
-from ..config import PermissionGroupData, data_manager
-from ..nodelib import Permissions
+from ..identity import is_private, resolve
+from ..service import service
+from ..utils import GroupEvent as GroupEvent
 
-GroupEvent: TypeAlias = (
-    GroupIncreaseNoticeEvent
-    | GroupAdminNoticeEvent
-    | GroupBanNoticeEvent
-    | GroupDecreaseNoticeEvent
-    | GroupMessageEvent
-    | GroupRecallNoticeEvent
-    | GroupRequestEvent
-    | GroupUploadNoticeEvent
-)
+
+async def check_event(
+    event: Event, kind: str, permission: str, *, direct: bool = False
+) -> bool:
+    key = resolve(event, kind)
+    if key is None or not permission:
+        return False
+    try:
+        return await service.check(key, permission, event, direct=direct)
+    except Exception:
+        logger.exception("LitePerm 权限检查失败，本次不授权")
+        return False
 
 
 @dataclass
 class PermissionChecker:
-    """
-    权限检查器基类
-    args:
-        permission: 权限节点
-    """
+    permission: str = ""
 
-    permission: str = field(default="")
+    def checker(self) -> Callable[[Event], Awaitable[bool]]:
+        permission = self.permission
 
-    def checker(self) -> Callable[[Event, str], Awaitable[bool]]:
-        """生成可被 Rule 使用的检查器闭包
+        async def check(event: Event) -> bool:
+            return await self._check_permission(event, permission)
 
-        Returns:
-            Callable[[Event], Awaitable[bool]]: 供Rule检查的Async函数
-        """
-
-        # 捕获当前权限值到闭包中
-        current_perm = self.permission or ""
-
-        async def _checker(event: Event, current_perm=current_perm) -> bool:
-            """实际执行检查的协程函数"""
-            # 通过闭包访问类变量（self.permission）
-            return await self._check_permission(event, current_perm)
-
-        return _checker
+        return check
 
     async def _check_permission(self, event: Event, perm: str) -> bool:
-        raise NotImplementedError("Awaitable '_check_permission' not implemented")
+        raise NotImplementedError
 
 
-@dataclass
 class UserPermissionChecker(PermissionChecker):
-    """
-    用户权限检查器
-    """
-
-    @override
     async def _check_permission(self, event: Event, perm: str) -> bool:
-        user_id = event.get_user_id()
-        user_data = data_manager.get_user_data(user_id)
-        logger.debug(f"checking user permission {user_id} {perm}")
-        perm_groups = user_data.permission_groups
-
-        for permg in perm_groups:
-            group_data: PermissionGroupData | None = (
-                data_manager.get_permission_group_data(permg)
-            )
-            if group_data is None:
-                raise ValueError(f"permission group {permg} not found")
-            if Permissions(group_data.permissions).check_permission(perm):
-                return True
-        return Permissions(user_data.model_dump()).check_permission(perm)
+        return await check_event(event, "user", perm)
 
 
 @dataclass
 class GroupPermissionChecker(PermissionChecker):
-    """
-    群组权限检查器
-    args:
-        only_group: 是否只允许群事件
-    """
-
     only_group: bool = True
 
-    @override
     async def _check_permission(self, event: Event, perm: str) -> bool:
-        if not isinstance(event, GroupEvent) and not self.only_group:
-            return True
-        elif not isinstance(event, GroupEvent):
-            return False
-        else:
-            g_event: GroupEvent = event
-        group_id: str = str(g_event.group_id)
-        group_data = data_manager.get_group_data(group_id)
-        logger.debug(f"checking group permission {group_id} {perm}")
-        perm_groups = group_data.permission_groups
-        for permg in perm_groups:
-            if (data := data_manager.get_permission_group_data(permg)) is not None:
-                if Permissions(data.permissions).check_permission(perm):
-                    return True
+        if is_private(event):
+            return not self.only_group
+        return await check_event(event, "group", perm)
 
-        return Permissions(group_data.model_dump()).check_permission(perm)
+
+async def has_any_permission(target: Event, permission: str) -> bool:
+    return await check_event(target, "group", permission) or await check_event(
+        target, "user", permission
+    )
+
+
+def any_has_permission(permission: str) -> Callable[[Event], Awaitable[bool]]:
+    async def check(event: Event) -> bool:
+        return await has_any_permission(event, permission)
+
+    return check
